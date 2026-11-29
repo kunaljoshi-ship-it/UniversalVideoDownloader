@@ -15,57 +15,136 @@ import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.View;
-import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
-import java.util.Locale;
+
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.util.Locale;
 
 public class MainActivity extends Activity {
     private EditText linkInput;
     private TextView status;
     private TextView history;
+    private ProgressBar progressBar;
+
+    private ClipboardManager clipboardManager;
+    private ClipboardManager.OnPrimaryClipChangedListener clipboardListener;
+
     private final Handler handler = new Handler(Looper.getMainLooper());
     private long activeDownloadId = -1;
+
     private final Runnable progressPoll = new Runnable() {
-        @Override public void run() {
+        @Override
+        public void run() {
             if (activeDownloadId != -1) {
                 updateDownloadProgress(activeDownloadId);
-                if (activeDownloadId != -1) handler.postDelayed(this, 1000);
+                if (activeDownloadId != -1) {
+                    handler.postDelayed(this, 1000);
+                }
             }
         }
     };
+
     private static final int NAVY = Color.rgb(22, 35, 58);
     private static final int BLUE = Color.rgb(35, 99, 210);
     private static final int MUTED = Color.rgb(100, 112, 130);
 
-    @Override public void onCreate(Bundle state) {
+    @Override
+    public void onCreate(Bundle state) {
         super.onCreate(state);
         buildScreen();
         handleIncomingIntent(getIntent());
         refreshHistory();
     }
 
-    @Override protected void onDestroy() {
+    @Override
+    protected void onResume() {
+        super.onResume();
+
+        clipboardManager = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+        if (clipboardManager != null) {
+            clipboardListener = () -> runOnUiThread(this::captureClipboardAndStart);
+            clipboardManager.addPrimaryClipChangedListener(clipboardListener);
+            captureClipboardAndStart();
+        }
+    }
+
+    @Override
+    protected void onPause() {
+        if (clipboardManager != null && clipboardListener != null) {
+            clipboardManager.removePrimaryClipChangedListener(clipboardListener);
+            clipboardListener = null;
+        }
+        super.onPause();
+    }
+
+    private void captureClipboardAndStart() {
+        if (clipboardManager == null || !clipboardManager.hasPrimaryClip()) {
+            return;
+        }
+
+        ClipData clip = clipboardManager.getPrimaryClip();
+        if (clip == null || clip.getItemCount() == 0) {
+            return;
+        }
+
+        CharSequence copied = clip.getItemAt(0).coerceToText(this);
+        if (copied == null) {
+            return;
+        }
+
+        String link = copied.toString().trim().split("\\s+")[0];
+        if (!link.startsWith("https://") && !link.startsWith("http://")) {
+            return;
+        }
+
+        // Avoid starting the same copied link again when the app resumes.
+        String previous = getPreferences(MODE_PRIVATE)
+                .getString("last_auto_link", "");
+        if (link.equals(previous)) {
+            return;
+        }
+
+        getPreferences(MODE_PRIVATE).edit()
+                .putString("last_auto_link", link)
+                .apply();
+
+        linkInput.setText(link);
+        status.setText("New copied link detected. Checking automatically...");
+        processLink();
+    }
+
+    @Override
+    protected void onDestroy() {
         handler.removeCallbacks(progressPoll);
+        if (clipboardManager != null && clipboardListener != null) {
+            clipboardManager.removePrimaryClipChangedListener(clipboardListener);
+        }
         super.onDestroy();
     }
 
-    @Override protected void onNewIntent(Intent intent) {
+    @Override
+    protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
         handleIncomingIntent(intent);
     }
 
     private void handleIncomingIntent(Intent intent) {
-        if (intent == null) return;
+        if (intent == null) {
+            return;
+        }
+
         if (Intent.ACTION_SEND.equals(intent.getAction())) {
             String shared = intent.getStringExtra(Intent.EXTRA_TEXT);
-            if (shared != null) linkInput.setText(shared.trim());
+            if (shared != null) {
+                linkInput.setText(shared.trim());
+            }
         } else if (Intent.ACTION_VIEW.equals(intent.getAction()) && intent.getData() != null) {
             linkInput.setText(intent.getData().toString());
         }
@@ -74,6 +153,7 @@ public class MainActivity extends Activity {
     private void buildScreen() {
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
+
         LinearLayout page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
         page.setPadding(dp(22), dp(30), dp(22), dp(24));
@@ -87,7 +167,7 @@ public class MainActivity extends Activity {
         page.addView(eyebrow);
 
         TextView title = new TextView(this);
-        title.setText("Universal Video\\nDownloader");
+        title.setText("Universal Video\nDownloader");
         title.setTextSize(29);
         title.setLineSpacing(dp(2), 1f);
         title.setTypeface(null, Typeface.BOLD);
@@ -97,7 +177,7 @@ public class MainActivity extends Activity {
         page.addView(title, titleP);
 
         TextView subtitle = new TextView(this);
-        subtitle.setText("Paste a link to check its source and download options.");
+        subtitle.setText("Copy a supported media link, then open this app. It will check the clipboard automatically.");
         subtitle.setTextSize(14);
         subtitle.setTextColor(MUTED);
         LinearLayout.LayoutParams subP = params(-1, -2);
@@ -140,14 +220,23 @@ public class MainActivity extends Activity {
         Button check = new Button(this);
         check.setText("Check link / Download");
         check.setTextColor(Color.WHITE);
-        check.setBackgroundTintList(android.content.res.ColorStateList.valueOf(BLUE));
+        check.setBackgroundTintList(
+                android.content.res.ColorStateList.valueOf(BLUE));
         LinearLayout.LayoutParams checkP = params(-1, -2);
         checkP.topMargin = dp(8);
         card.addView(check, checkP);
         check.setOnClickListener(v -> processLink());
 
+        progressBar = new ProgressBar(
+                this, null, android.R.attr.progressBarStyleHorizontal);
+        progressBar.setMax(100);
+        progressBar.setProgress(0);
+        LinearLayout.LayoutParams progressP = params(-1, dp(8));
+        progressP.topMargin = dp(12);
+        card.addView(progressBar, progressP);
+
         status = new TextView(this);
-        status.setText("Ready — paste a link to begin.");
+        status.setText("Ready — copy a link and open the app.");
         status.setTextSize(14);
         status.setTextColor(NAVY);
         status.setPadding(dp(2), dp(14), dp(2), dp(4));
@@ -172,7 +261,7 @@ public class MainActivity extends Activity {
         page.addView(history, histP);
 
         TextView note = new TextView(this);
-        note.setText("Platform note: public links are not always downloadable. This version downloads direct video-file URLs and identifies supported social platforms. Platform downloads require an official or otherwise authorised media source. Private, login-protected and DRM-protected content is not bypassed.");
+        note.setText("Platform note: this version downloads direct video-file URLs. It identifies social-platform links but does not extract arbitrary videos from YouTube, Instagram, Facebook, Reddit or X. Use only media you are authorised to download. Private, login-protected and DRM-protected content is not bypassed.");
         note.setTextSize(11);
         note.setTextColor(MUTED);
         LinearLayout.LayoutParams noteP = params(-1, -2);
@@ -184,7 +273,9 @@ public class MainActivity extends Activity {
     }
 
     private void pasteClipboard() {
-        ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+        ClipboardManager cm =
+                (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+
         if (cm != null && cm.hasPrimaryClip()) {
             ClipData clip = cm.getPrimaryClip();
             if (clip != null && clip.getItemCount() > 0) {
@@ -196,6 +287,7 @@ public class MainActivity extends Activity {
                 }
             }
         }
+
         status.setText("Clipboard is empty. Copy a video link first.");
     }
 
@@ -209,7 +301,11 @@ public class MainActivity extends Activity {
         String candidate = raw.split("\\s+")[0].trim();
         Uri uri = Uri.parse(candidate);
         String scheme = uri.getScheme();
-        if (scheme == null || !(scheme.equalsIgnoreCase("http") || scheme.equalsIgnoreCase("https")) || uri.getHost() == null) {
+
+        if (scheme == null
+                || !(scheme.equalsIgnoreCase("http")
+                || scheme.equalsIgnoreCase("https"))
+                || uri.getHost() == null) {
             status.setText("Invalid link. Please enter a complete http:// or https:// address.");
             return;
         }
@@ -218,13 +314,18 @@ public class MainActivity extends Activity {
         String platform = detectPlatform(host);
 
         if ("Direct video".equals(platform)) {
-            status.setText("Checking whether this link serves a direct video file…");
+            status.setText("Checking whether this link serves a direct video file...");
             new Thread(() -> {
                 String contentType = checkVideoContentType(candidate);
                 runOnUiThread(() -> {
-                    if ((contentType != null && contentType.toLowerCase(Locale.ROOT).startsWith("video/")) || hasVideoExtension(uri.getPath())) {
-                        status.setText("Direct video confirmed (" + contentType + "). Starting download…");
-                        startDirectDownload(candidate, uri.getPath() == null ? "" : uri.getPath().toLowerCase(Locale.ROOT));
+                    if ((contentType != null
+                            && contentType.toLowerCase(Locale.ROOT).startsWith("video/"))
+                            || hasVideoExtension(uri.getPath())) {
+                        status.setText("Direct video confirmed. Starting download...");
+                        startDirectDownload(candidate,
+                                uri.getPath() == null
+                                        ? ""
+                                        : uri.getPath().toLowerCase(Locale.ROOT));
                     } else {
                         status.setText("This address did not return a direct video file. It may be a webpage or social-media post. This version downloads direct video URLs only.");
                     }
@@ -233,19 +334,24 @@ public class MainActivity extends Activity {
             return;
         }
 
-        if ("Instagram".equals(platform) &&
-                (uri.getPath() == null || !uri.getPath().matches("/(reel|reels|p|tv)/[^/]+/?"))) {
+        if ("Instagram".equals(platform)
+                && (uri.getPath() == null
+                || !uri.getPath().matches("/(reel|reels|p|tv)/[^/]+/?"))) {
             status.setText("Instagram detected, but the Reel/post ID is missing. Please check the link.");
             return;
         }
 
-        status.setText(platform + " detected. This starter build cannot fetch arbitrary social-media videos. A platform-approved or otherwise authorised media source is needed. No social-media password is requested.");
+        status.setText(platform
+                + " detected. This version cannot fetch arbitrary social-media videos. "
+                + "A platform-approved or otherwise authorised media source is required.");
     }
 
     private boolean hasVideoExtension(String path) {
-        if (path == null) return false;
+        if (path == null) {
+            return false;
+        }
         String lower = path.toLowerCase(Locale.ROOT);
-        return lower.matches(".*\\\\.(mp4|m4v|mov|webm|mkv)$");
+        return lower.matches(".*\\.(mp4|m4v|mov|webm|mkv)$");
     }
 
     private String checkVideoContentType(String link) {
@@ -256,23 +362,41 @@ public class MainActivity extends Activity {
             connection.setConnectTimeout(12000);
             connection.setReadTimeout(12000);
             connection.setInstanceFollowRedirects(true);
-            connection.setRequestProperty("User-Agent", "UniversalVideoDownloader/1.2");
+            connection.setRequestProperty(
+                    "User-Agent", "UniversalVideoDownloader/1.3");
+
             int code = connection.getResponseCode();
             String type = connection.getContentType();
             return (code >= 200 && code < 400) ? type : null;
         } catch (Exception e) {
             return null;
         } finally {
-            if (connection != null) connection.disconnect();
+            if (connection != null) {
+                connection.disconnect();
+            }
         }
     }
 
     private String detectPlatform(String host) {
-        if (host.equals("instagram.com") || host.endsWith(".instagram.com")) return "Instagram";
-        if (host.equals("youtube.com") || host.endsWith(".youtube.com") || host.equals("youtu.be")) return "YouTube";
-        if (host.equals("reddit.com") || host.endsWith(".reddit.com") || host.equals("redd.it")) return "Reddit";
-        if (host.equals("facebook.com") || host.endsWith(".facebook.com") || host.equals("fb.watch")) return "Facebook";
-        if (host.equals("x.com") || host.endsWith(".x.com") || host.equals("twitter.com") || host.endsWith(".twitter.com")) return "X (Twitter)";
+        if (host.equals("instagram.com") || host.endsWith(".instagram.com")) {
+            return "Instagram";
+        }
+        if (host.equals("youtube.com") || host.endsWith(".youtube.com")
+                || host.equals("youtu.be")) {
+            return "YouTube";
+        }
+        if (host.equals("reddit.com") || host.endsWith(".reddit.com")
+                || host.equals("redd.it")) {
+            return "Reddit";
+        }
+        if (host.equals("facebook.com") || host.endsWith(".facebook.com")
+                || host.equals("fb.watch")) {
+            return "Facebook";
+        }
+        if (host.equals("x.com") || host.endsWith(".x.com")
+                || host.equals("twitter.com") || host.endsWith(".twitter.com")) {
+            return "X (Twitter)";
+        }
         return "Direct video";
     }
 
@@ -281,23 +405,39 @@ public class MainActivity extends Activity {
             String ext = "mp4";
             int dot = path == null ? -1 : path.lastIndexOf('.');
             if (dot >= 0 && dot < path.length() - 1) {
-                String candidateExt = path.substring(dot + 1).toLowerCase(Locale.ROOT);
-                if (candidateExt.matches("mp4|m4v|mov|webm|mkv")) ext = candidateExt;
+                String candidateExt =
+                        path.substring(dot + 1).toLowerCase(Locale.ROOT);
+                if (candidateExt.matches("mp4|m4v|mov|webm|mkv")) {
+                    ext = candidateExt;
+                }
             }
-            String filename = "video_" + System.currentTimeMillis() + "." + ext;
-            DownloadManager.Request request = new DownloadManager.Request(Uri.parse(url));
+
+            String filename =
+                    "video_" + System.currentTimeMillis() + "." + ext;
+
+            DownloadManager.Request request =
+                    new DownloadManager.Request(Uri.parse(url));
             request.setTitle("Video download");
             request.setDescription("Downloading video file");
             request.setMimeType("video/*");
-            request.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+            request.setNotificationVisibility(
+                    DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
             request.setAllowedOverMetered(true);
             request.setAllowedOverRoaming(false);
-            request.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, filename);
-            DownloadManager manager = (DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE);
+            request.setDestinationInExternalPublicDir(
+                    Environment.DIRECTORY_DOWNLOADS, filename);
+
+            DownloadManager manager =
+                    (DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE);
             long id = manager.enqueue(request);
+
             activeDownloadId = id;
-            getPreferences(MODE_PRIVATE).edit().putLong("last_download_id", id).apply();
-            status.setText("Download queued. Checking progress…");
+            getPreferences(MODE_PRIVATE).edit()
+                    .putLong("last_download_id", id).apply();
+
+            progressBar.setIndeterminate(false);
+            progressBar.setProgress(0);
+            status.setText("Download queued. Checking progress...");
             handler.removeCallbacks(progressPoll);
             handler.post(progressPoll);
             refreshHistory();
@@ -307,88 +447,148 @@ public class MainActivity extends Activity {
     }
 
     private void updateDownloadProgress(long id) {
-        DownloadManager manager = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
+        DownloadManager manager =
+                (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
         Cursor cursor = null;
+
         try {
-            cursor = manager.query(new DownloadManager.Query().setFilterById(id));
+            cursor = manager.query(
+                    new DownloadManager.Query().setFilterById(id));
+
             if (cursor == null || !cursor.moveToFirst()) {
                 activeDownloadId = -1;
                 return;
             }
-            int state = cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS));
-            long downloaded = cursor.getLong(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR));
-            long total = cursor.getLong(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES));
+
+            int state = cursor.getInt(
+                    cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS));
+            long downloaded = cursor.getLong(
+                    cursor.getColumnIndexOrThrow(
+                            DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR));
+            long total = cursor.getLong(
+                    cursor.getColumnIndexOrThrow(
+                            DownloadManager.COLUMN_TOTAL_SIZE_BYTES));
+
             if (state == DownloadManager.STATUS_SUCCESSFUL) {
-                status.setText("Download complete. Saved in your phone's Downloads folder.");
+                progressBar.setIndeterminate(false);
+                progressBar.setProgress(100);
+                status.setText(
+                        "Download complete. Saved in your phone's Downloads folder.");
                 activeDownloadId = -1;
                 refreshHistory();
             } else if (state == DownloadManager.STATUS_FAILED) {
-                int reason = cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_REASON));
-                status.setText("Download failed. Android error code: " + reason);
+                int reason = cursor.getInt(
+                        cursor.getColumnIndexOrThrow(
+                                DownloadManager.COLUMN_REASON));
+                progressBar.setIndeterminate(false);
+                status.setText(
+                        "Download failed. Android error code: " + reason);
                 activeDownloadId = -1;
                 refreshHistory();
             } else if (state == DownloadManager.STATUS_RUNNING && total > 0) {
+                progressBar.setIndeterminate(false);
                 int percent = (int) ((downloaded * 100L) / total);
-                status.setText("Downloading… " + percent + "% (" + formatBytes(downloaded) + " of " + formatBytes(total) + ")");
+                progressBar.setProgress(percent);
+                status.setText("Downloading... " + percent + "% ("
+                        + formatBytes(downloaded) + " of "
+                        + formatBytes(total) + ")");
             } else if (state == DownloadManager.STATUS_RUNNING) {
-                status.setText("Downloading… " + formatBytes(downloaded) + " received");
+                progressBar.setIndeterminate(true);
+                status.setText("Downloading... "
+                        + formatBytes(downloaded) + " received");
             } else {
-                status.setText("Download queued or waiting for network…");
+                progressBar.setIndeterminate(false);
+                status.setText("Download queued or waiting for network...");
             }
         } catch (Exception e) {
-            status.setText("Download is running. Check the Android notification for details.");
+            status.setText(
+                    "Download is running. Check the Android notification for details.");
             activeDownloadId = -1;
         } finally {
-            if (cursor != null) cursor.close();
+            if (cursor != null) {
+                cursor.close();
+            }
         }
     }
 
     private String formatBytes(long bytes) {
-        if (bytes < 1024) return bytes + " B";
-        if (bytes < 1024 * 1024) return String.format(Locale.US, "%.1f KB", bytes / 1024.0);
-        return String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0));
+        if (bytes < 1024) {
+            return bytes + " B";
+        }
+        if (bytes < 1024 * 1024) {
+            return String.format(Locale.US, "%.1f KB", bytes / 1024.0);
+        }
+        return String.format(Locale.US, "%.1f MB",
+                bytes / (1024.0 * 1024.0));
     }
 
     private void refreshHistory() {
-        if (history == null) return;
-        DownloadManager manager = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
+        if (history == null) {
+            return;
+        }
+
+        DownloadManager manager =
+                (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
         if (manager == null) {
             history.setText("Download history is not available on this device.");
             return;
         }
+
         Cursor cursor = null;
         StringBuilder result = new StringBuilder();
+
         try {
             cursor = manager.query(new DownloadManager.Query().setFilterByStatus(
-                    DownloadManager.STATUS_PENDING | DownloadManager.STATUS_RUNNING |
-                    DownloadManager.STATUS_PAUSED | DownloadManager.STATUS_SUCCESSFUL |
-                    DownloadManager.STATUS_FAILED));
+                    DownloadManager.STATUS_PENDING
+                            | DownloadManager.STATUS_RUNNING
+                            | DownloadManager.STATUS_PAUSED
+                            | DownloadManager.STATUS_SUCCESSFUL
+                            | DownloadManager.STATUS_FAILED));
+
             int count = 0;
             while (cursor != null && cursor.moveToNext() && count < 8) {
-                String name = cursor.getString(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_TITLE));
-                int state = cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS));
+                String name = cursor.getString(
+                        cursor.getColumnIndexOrThrow(
+                                DownloadManager.COLUMN_TITLE));
+                int state = cursor.getInt(
+                        cursor.getColumnIndexOrThrow(
+                                DownloadManager.COLUMN_STATUS));
+
                 String label;
-                if (state == DownloadManager.STATUS_SUCCESSFUL) label = "Completed";
-                else if (state == DownloadManager.STATUS_FAILED) label = "Failed";
-                else if (state == DownloadManager.STATUS_RUNNING) label = "Downloading";
-                else if (state == DownloadManager.STATUS_PAUSED) label = "Paused";
-                else label = "Queued";
-                result.append("• ").append(name).append(" — ").append(label).append("\\n");
+                if (state == DownloadManager.STATUS_SUCCESSFUL) {
+                    label = "Completed";
+                } else if (state == DownloadManager.STATUS_FAILED) {
+                    label = "Failed";
+                } else if (state == DownloadManager.STATUS_RUNNING) {
+                    label = "Downloading";
+                } else if (state == DownloadManager.STATUS_PAUSED) {
+                    label = "Paused";
+                } else {
+                    label = "Queued";
+                }
+
+                result.append("• ").append(name)
+                        .append(" — ").append(label).append("\n");
                 count++;
             }
-            history.setText(count == 0 ? "No downloads yet." : result.toString());
+
+            history.setText(
+                    count == 0 ? "No downloads yet." : result.toString());
         } catch (Exception e) {
             history.setText("Could not read download history.");
         } finally {
-            if (cursor != null) cursor.close();
+            if (cursor != null) {
+                cursor.close();
+            }
         }
     }
 
-    private LinearLayout.LayoutParams params(int w, int h) {
-        return new LinearLayout.LayoutParams(w, h);
+    private LinearLayout.LayoutParams params(int width, int height) {
+        return new LinearLayout.LayoutParams(width, height);
     }
 
     private int dp(int value) {
-        return (int) (value * getResources().getDisplayMetrics().density);
+        return (int) (value
+                * getResources().getDisplayMetrics().density);
     }
 }
