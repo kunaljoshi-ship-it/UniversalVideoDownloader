@@ -12,6 +12,8 @@ import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
@@ -20,11 +22,23 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import java.util.Locale;
+import java.net.HttpURLConnection;
+import java.net.URL;
 
 public class MainActivity extends Activity {
     private EditText linkInput;
     private TextView status;
     private TextView history;
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private long activeDownloadId = -1;
+    private final Runnable progressPoll = new Runnable() {
+        @Override public void run() {
+            if (activeDownloadId != -1) {
+                updateDownloadProgress(activeDownloadId);
+                if (activeDownloadId != -1) handler.postDelayed(this, 1000);
+            }
+        }
+    };
     private static final int NAVY = Color.rgb(22, 35, 58);
     private static final int BLUE = Color.rgb(35, 99, 210);
     private static final int MUTED = Color.rgb(100, 112, 130);
@@ -34,6 +48,11 @@ public class MainActivity extends Activity {
         buildScreen();
         handleIncomingIntent(getIntent());
         refreshHistory();
+    }
+
+    @Override protected void onDestroy() {
+        handler.removeCallbacks(progressPoll);
+        super.onDestroy();
     }
 
     @Override protected void onNewIntent(Intent intent) {
@@ -199,12 +218,18 @@ public class MainActivity extends Activity {
         String platform = detectPlatform(host);
 
         if ("Direct video".equals(platform)) {
-            String path = uri.getPath() == null ? "" : uri.getPath().toLowerCase(Locale.ROOT);
-            if (path.matches(".*\\.(mp4|m4v|mov|webm)$")) {
-                startDirectDownload(candidate, path);
-            } else {
-                status.setText("Website link detected, but it is not a recognised direct video file. This build downloads direct MP4, M4V, MOV or WEBM links only.");
-            }
+            status.setText("Checking whether this link serves a direct video file…");
+            new Thread(() -> {
+                String contentType = checkVideoContentType(candidate);
+                runOnUiThread(() -> {
+                    if ((contentType != null && contentType.toLowerCase(Locale.ROOT).startsWith("video/")) || hasVideoExtension(uri.getPath())) {
+                        status.setText("Direct video confirmed (" + contentType + "). Starting download…");
+                        startDirectDownload(candidate, uri.getPath() == null ? "" : uri.getPath().toLowerCase(Locale.ROOT));
+                    } else {
+                        status.setText("This address did not return a direct video file. It may be a webpage or social-media post. This version downloads direct video URLs only.");
+                    }
+                });
+            }).start();
             return;
         }
 
@@ -215,6 +240,31 @@ public class MainActivity extends Activity {
         }
 
         status.setText(platform + " detected. This starter build cannot fetch arbitrary social-media videos. A platform-approved or otherwise authorised media source is needed. No social-media password is requested.");
+    }
+
+    private boolean hasVideoExtension(String path) {
+        if (path == null) return false;
+        String lower = path.toLowerCase(Locale.ROOT);
+        return lower.matches(".*\\\\.(mp4|m4v|mov|webm|mkv)$");
+    }
+
+    private String checkVideoContentType(String link) {
+        HttpURLConnection connection = null;
+        try {
+            connection = (HttpURLConnection) new URL(link).openConnection();
+            connection.setRequestMethod("HEAD");
+            connection.setConnectTimeout(12000);
+            connection.setReadTimeout(12000);
+            connection.setInstanceFollowRedirects(true);
+            connection.setRequestProperty("User-Agent", "UniversalVideoDownloader/1.2");
+            int code = connection.getResponseCode();
+            String type = connection.getContentType();
+            return (code >= 200 && code < 400) ? type : null;
+        } catch (Exception e) {
+            return null;
+        } finally {
+            if (connection != null) connection.disconnect();
+        }
     }
 
     private String detectPlatform(String host) {
@@ -228,7 +278,12 @@ public class MainActivity extends Activity {
 
     private void startDirectDownload(String url, String path) {
         try {
-            String ext = path.substring(path.lastIndexOf('.') + 1);
+            String ext = "mp4";
+            int dot = path == null ? -1 : path.lastIndexOf('.');
+            if (dot >= 0 && dot < path.length() - 1) {
+                String candidateExt = path.substring(dot + 1).toLowerCase(Locale.ROOT);
+                if (candidateExt.matches("mp4|m4v|mov|webm|mkv")) ext = candidateExt;
+            }
             String filename = "video_" + System.currentTimeMillis() + "." + ext;
             DownloadManager.Request request = new DownloadManager.Request(Uri.parse(url));
             request.setTitle("Video download");
@@ -240,12 +295,58 @@ public class MainActivity extends Activity {
             request.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, filename);
             DownloadManager manager = (DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE);
             long id = manager.enqueue(request);
+            activeDownloadId = id;
             getPreferences(MODE_PRIVATE).edit().putLong("last_download_id", id).apply();
-            status.setText("Download queued. Android will show progress and notify you when it finishes.");
+            status.setText("Download queued. Checking progress…");
+            handler.removeCallbacks(progressPoll);
+            handler.post(progressPoll);
             refreshHistory();
         } catch (Exception e) {
             status.setText("Could not start download: " + e.getMessage());
         }
+    }
+
+    private void updateDownloadProgress(long id) {
+        DownloadManager manager = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
+        Cursor cursor = null;
+        try {
+            cursor = manager.query(new DownloadManager.Query().setFilterById(id));
+            if (cursor == null || !cursor.moveToFirst()) {
+                activeDownloadId = -1;
+                return;
+            }
+            int state = cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS));
+            long downloaded = cursor.getLong(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR));
+            long total = cursor.getLong(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES));
+            if (state == DownloadManager.STATUS_SUCCESSFUL) {
+                status.setText("Download complete. Saved in your phone's Downloads folder.");
+                activeDownloadId = -1;
+                refreshHistory();
+            } else if (state == DownloadManager.STATUS_FAILED) {
+                int reason = cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_REASON));
+                status.setText("Download failed. Android error code: " + reason);
+                activeDownloadId = -1;
+                refreshHistory();
+            } else if (state == DownloadManager.STATUS_RUNNING && total > 0) {
+                int percent = (int) ((downloaded * 100L) / total);
+                status.setText("Downloading… " + percent + "% (" + formatBytes(downloaded) + " of " + formatBytes(total) + ")");
+            } else if (state == DownloadManager.STATUS_RUNNING) {
+                status.setText("Downloading… " + formatBytes(downloaded) + " received");
+            } else {
+                status.setText("Download queued or waiting for network…");
+            }
+        } catch (Exception e) {
+            status.setText("Download is running. Check the Android notification for details.");
+            activeDownloadId = -1;
+        } finally {
+            if (cursor != null) cursor.close();
+        }
+    }
+
+    private String formatBytes(long bytes) {
+        if (bytes < 1024) return bytes + " B";
+        if (bytes < 1024 * 1024) return String.format(Locale.US, "%.1f KB", bytes / 1024.0);
+        return String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0));
     }
 
     private void refreshHistory() {
