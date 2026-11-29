@@ -68,9 +68,23 @@ public class MainActivity extends Activity {
 
         clipboardManager = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
         if (clipboardManager != null) {
-            clipboardListener = () -> runOnUiThread(this::captureClipboardAndStart);
-            clipboardManager.addPrimaryClipChangedListener(clipboardListener);
-            captureClipboardAndStart();
+            if (clipboardListener == null) {
+                clipboardListener = () ->
+                        handler.postDelayed(this::captureClipboardAndStart, 250);
+                clipboardManager.addPrimaryClipChangedListener(clipboardListener);
+            }
+
+            // Android may not expose the clipboard until the activity is in the foreground.
+            handler.postDelayed(this::captureClipboardAndStart, 500);
+        }
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) {
+            // Retry after the app window has actually become active.
+            handler.postDelayed(this::captureClipboardAndStart, 300);
         }
     }
 
@@ -98,12 +112,25 @@ public class MainActivity extends Activity {
             return;
         }
 
-        String link = copied.toString().trim().split("\\s+")[0];
+        String value = copied.toString().trim();
+        if (value.isEmpty()) {
+            return;
+        }
+
+        String link = value.split("\\s+")[0].trim();
         if (!link.startsWith("https://") && !link.startsWith("http://")) {
             return;
         }
 
-        // Avoid starting the same copied link again when the app resumes.
+        // Always show the copied link, even if it was handled previously.
+        if (linkInput != null) {
+            String visible = linkInput.getText().toString().trim();
+            if (!link.equals(visible)) {
+                linkInput.setText(link);
+            }
+        }
+
+        // Do not automatically queue the same link repeatedly.
         String previous = getPreferences(MODE_PRIVATE)
                 .getString("last_auto_link", "");
         if (link.equals(previous)) {
@@ -114,8 +141,9 @@ public class MainActivity extends Activity {
                 .putString("last_auto_link", link)
                 .apply();
 
-        linkInput.setText(link);
-        status.setText("New copied link detected. Checking automatically...");
+        if (status != null) {
+            status.setText("New copied link detected. Checking automatically...");
+        }
         processLink();
     }
 
